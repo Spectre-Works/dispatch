@@ -54,18 +54,19 @@ DISPATCH applies their median offset to today's calculated sunset, up to
 history is insufficient, after clearing Activity, or after replacing the
 solar production source until new history qualifies.
 
-DISPATCH can use the last confirmed off state of an unreadable outlet for
-up to 60 seconds from the last successful observation. A possible on command,
-identity mismatch, or network reconnect invalidates that evidence. With fresh
-energy readings, DISPATCH continues estimating solar coverage for the running
-miners. If those readings show a shortfall, daylight gap coverage can still
-use paid power and reserves for possible draw on the unreadable outlet.
+DISPATCH remembers an outlet's last confirmed off state through polling
+failures and Wi-Fi reconnects and saves it with the operations journal. An
+unreadable outlet last confirmed off contributes no load to solar and budget
+decisions for other outlets. DISPATCH requires a fresh observation before
+switching that outlet. An on request, a reported on state, an identity
+mismatch, or a changed pairing clears the remembered off state.
 
 Within daylight hours, gap coverage can also keep observed running miners on
 while the energy source is unavailable. For the allowance, DISPATCH counts
 draw without measured solar coverage as paid. The gap timer, allowance,
 mining hours, and Quiet Hours still apply. Solar-dependent starts and preset
-increases that rely on solar require fresh energy and outlet readings.
+increases require fresh energy readings and readings from outlets that may
+be drawing power.
 
 ## Presets
 

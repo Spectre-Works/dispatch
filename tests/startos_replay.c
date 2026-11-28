@@ -241,12 +241,11 @@ static void daylight_outlet_dropout(void)
     assert(!state.budget.used_nano_cents && !telemetry_miner(0)->paid_mwh);
     in = inputs(elapsed, replay_clock());
     decide(&in, decisions, replay_clock());
-    assert(in.solar.fresh && !in.solar.load_known && in.solar.load_retained && !in.accounting_valid && !in.outlet[1].fresh);
-    assert(in.solar.bridge.unobserved_watts == DISPATCH_METER_CHANNEL_WATTS);
+    assert(in.solar.fresh && in.solar.load_known && in.accounting_valid && !in.outlet[1].fresh);
     assert(dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_WAIT);
     assert(decisions[0].action == DISPATCH_KEEP && decisions[0].reason == DISPATCH_SOLAR_COVERED);
     assert(decisions[1].action == DISPATCH_KEEP && decisions[1].reason == DISPATCH_UNOBSERVED);
-    assert(decisions[2].action == DISPATCH_KEEP && decisions[2].reason == DISPATCH_SOLAR_LOAD_UNKNOWN);
+    assert(decisions[2].action == DISPATCH_ON && decisions[2].reason == DISPATCH_SOLAR_START);
     installation_read(&view);
     assert(view.energy.solar_covered_watts == 700);
 
@@ -258,7 +257,7 @@ static void daylight_outlet_dropout(void)
     assert(timeline_event_cursor() == events_after_miss + 1);
     assert(timeline_event_read(events_after_miss, &event) && event.kind == EVENT_DAYLIGHT_BRIDGE_STARTED);
     in = inputs(elapsed, replay_clock());
-    in.used_nano_cents = 21000000000ULL;
+    in.used_nano_cents = 21900000000ULL;
     assert(dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_BUDGET);
     state.budget.gap_mask = 1u << 1;
     in = inputs(elapsed, replay_clock());
@@ -273,23 +272,42 @@ static void daylight_outlet_dropout(void)
     assert(dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_EVIDENCE);
     runtime[1].pending = DISPATCH_KEEP;
 
-    elapsed = spare_observed + SOURCE_GRACE_SECONDS;
-    observation(2, SHELLY_OK, &spare, NULL, true, elapsed);
-    sample(elapsed, 700, 1010000);
-    assert(inputs(elapsed, replay_clock()).solar.load_retained);
-    sample(elapsed + 1, 700, 1010200);
-    in = inputs(elapsed, replay_clock());
-    assert(!in.solar.load_retained && dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_EVIDENCE);
+    const uint32_t outage = SOURCE_GRACE_SECONDS + 30;
+    const uint32_t before_long_outage = timeline_event_cursor();
+    for (uint32_t offset = 15; offset <= outage; offset += 5) {
+        elapsed = spare_observed + offset;
+        observation(2, SHELLY_OK, &spare, NULL, true, elapsed);
+        sample(elapsed, 700, 1000000 + 972 * (offset / 5));
+        in = inputs(elapsed, replay_clock());
+        decide(&in, decisions, replay_clock());
+        assert(in.solar.load_known && in.accounting_valid && !in.outlet[1].fresh);
+        assert(decisions[0].action == DISPATCH_KEEP && decisions[0].reason == DISPATCH_SOLAR_COVERED);
+        assert(decisions[1].action == DISPATCH_KEEP && decisions[1].reason == DISPATCH_UNOBSERVED);
+        update_solar_shed_timer(elapsed);
+        update_daylight_bridge(elapsed);
+        assert(!bridge_active && !paid_authority && !state.budget.used_nano_cents);
+    }
+    timeline_flush_events();
+    assert(timeline_event_cursor() == before_long_outage + 1);
+    assert(timeline_event_read(before_long_outage, &event) && event.kind == EVENT_DAYLIGHT_BRIDGE_REARMED);
 
-    observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
-    observation(1, SHELLY_IDENTITY, &spare, NULL, true, elapsed);
-    observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
-    assert(!inputs(elapsed, replay_clock()).solar.load_retained);
-    observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
     ++runtime[1].connection_epoch;
     observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
-    assert(!inputs(elapsed, replay_clock()).solar.load_retained);
-    puts("An outlet last confirmed off keeps solar coverage until its evidence expires");
+    assert(confirmed_off(1) && inputs(elapsed, replay_clock()).solar.load_known);
+    assert(save() == ESP_OK && (saved_outlets_off & (1u << 1)));
+    observation(1, SHELLY_IDENTITY, &spare, NULL, true, elapsed);
+    observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
+    assert(!confirmed_off(1) && !inputs(elapsed, replay_clock()).solar.load_known);
+    assert(!(saved_outlets_off & (1u << 1)));
+    observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
+    assert(confirmed_off(1));
+    shelly_sample active = spare;
+    active.on = true;
+    active.watts = 500;
+    observation(1, SHELLY_OK, &active, NULL, true, elapsed);
+    observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
+    assert(!confirmed_off(1) && !inputs(elapsed, replay_clock()).solar.load_known);
+    puts("An unreachable outlet last confirmed off leaves healthy outlets operating beyond the old timeout");
 }
 
 static void checkpoint_solar_meter(void)
@@ -321,10 +339,10 @@ static void reconcile_solar_meter(const char *scenario)
     sample(resumed, 734, counter);
     assert(state.budget.anchor[0].total_mwh == 1000000 && runtime[0].meter_wait_until);
     assert(!state.budget.used_nano_cents);
-    observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
-
     const bool missing = !strcmp(scenario, "meter-reboot-missing");
     const bool covered = !strcmp(scenario, "meter-reboot-solar");
+    assert(confirmed_off(1) && !fresh(&runtime[1], elapsed));
+    if (!covered) observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
     if (!missing) {
         solar.result = ECU_OK;
         solar.sampled = true;
@@ -342,6 +360,8 @@ static void reconcile_solar_meter(const char *scenario)
     assert(telemetry_miner(0)->status & TIMELINE_CATCHUP);
     const uint64_t solar_mwh = state.solar_days[state.budget.day % DISPATCH_EVIDENCE_DAYS].energy_mwh;
     if (covered) {
+        const dispatch_inputs in = inputs(elapsed, replay_clock());
+        assert(in.solar.load_known && in.accounting_valid && !in.outlet[1].fresh);
         assert(solar_mwh == counter - 1000000);
         assert(!state.budget.used_nano_cents && !telemetry_miner(0)->paid_mwh);
         sample(elapsed + 5, 734, counter + 1019);

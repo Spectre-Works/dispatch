@@ -36,6 +36,7 @@ enum { INSTALLATION_VERSION = 30, LEGACY_VERSION = 29, HOME_METER_VERSION = 28, 
        SOLAR_START_RESERVATION = 30 };
 enum { PRESET_BINDING_BYTES = 192 };
 enum { ACTIVITY_GENERATION_TAG = 0x44534147 };
+enum { OUTLETS_OFF_TAG = 0x44534f46 };
 enum { SOLAR_HISTORY_TAG = 0x5348, TELEMETRY_SECONDS = 10, SUNSET_HISTORY_TIER = 1,
        SUNSET_DARK_SECONDS = 30 * 60, SUNSET_LIT_DECAWATTS = 2 };
 enum { TEST_CONFIRM_SECONDS = 20, TEST_HASH_WARMUP = 30, TEST_METER_WARMUP = 120,
@@ -150,6 +151,9 @@ typedef struct {
     _Alignas(uint64_t) follow_settings follow;
     _Alignas(uint64_t) solar_daily_evidence solar_days[DISPATCH_EVIDENCE_DAYS];
     _Alignas(uint64_t) bool plan_ready;
+    // Use the padding before efficiency to preserve the operations journal layout.
+    uint8_t outlets_off;
+    uint32_t outlets_off_tag;
     _Alignas(uint64_t) dispatch_efficiency efficiency[DISPATCH_LIMIT];
     char equipment_name[DISPATCH_LIMIT][EQUIPMENT_NAME_BYTES];
     _Alignas(uint64_t) dispatch_weekend_plan weekend;
@@ -216,6 +220,7 @@ typedef struct {
 } device_runtime;
 
 static installation_store state, rollback;
+static uint8_t saved_outlets_off;
 static const dispatch_timezone *active_timezone;
 static device_runtime runtime[DISPATCH_LIMIT];
 static notification_queue notifications;
@@ -623,9 +628,21 @@ static esp_err_t save(void)
     storage_error = result != ESP_OK;
     if (!storage_error) {
         dirty = false;
+        saved_outlets_off = state.outlets_off;
     }
     next_checkpoint = network_uptime() + CHECKPOINT_SECONDS;
     return result;
+}
+
+static void remember_outlet_off(unsigned slot, bool off)
+{
+    const unsigned bit = 1u << slot;
+    if (!!(state.outlets_off & bit) == off) return;
+    if (off) state.outlets_off |= bit;
+    else state.outlets_off &= ~bit;
+    dirty = true;
+    // Invalidating a saved observation must survive a reset before the next checkpoint.
+    if (!off && (saved_outlets_off & bit)) save();
 }
 
 static bool same_device(const association *a, const association *b)
@@ -700,6 +717,7 @@ static esp_err_t configure(const dispatch_policy *policy, const dispatch_quiet_h
         association next = devices[i - first];
         if (!same_device(old, &next)) {
             changed |= 1u << i;
+            state.outlets_off &= ~(1u << i);
             state.first_run[i] = 0;
             state.follow.start_watts[i] = 0;
             state.profile[i] = (dispatch_profile){0};
@@ -1062,9 +1080,10 @@ esp_err_t installation_mqtt(const mqtt_endpoint *endpoint, bool keep_credentials
     lock();
     const bool same_host = !strcmp(endpoint->ip, state.mqtt.ip) && endpoint->port == state.mqtt.port &&
         !strcmp(endpoint->tls_name, state.mqtt.tls_name);
-    bool used = false;
+    unsigned paired = 0;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i)
-        used |= outlet_identity(state.settings.device[i].shelly.identity) == OUTLET_MQTT;
+        if (outlet_identity(state.settings.device[i].shelly.identity) == OUTLET_MQTT) paired |= 1u << i;
+    const bool used = paired != 0;
     if ((used && !same_host && state.mqtt.ip[0]) ||
         (keep_credentials && (!same_host || !state.mqtt.user[0]))) {
         unlock();
@@ -1073,7 +1092,10 @@ esp_err_t installation_mqtt(const mqtt_endpoint *endpoint, bool keep_credentials
     rollback = state;
     state.mqtt = *endpoint;
     if (keep_credentials) state.mqtt = rollback.mqtt;
-    if (used) energy_preview();
+    if (used) {
+        state.outlets_off &= ~paired;
+        energy_preview();
+    }
     const esp_err_t result = save();
     if (result == ESP_OK) {
         ++mqtt_probe.revision;
@@ -1082,7 +1104,7 @@ esp_err_t installation_mqtt(const mqtt_endpoint *endpoint, bool keep_credentials
     if (result == ESP_OK && used) {
         clear_energy_commands();
         for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
-            if (outlet_identity(state.settings.device[i].shelly.identity) != OUTLET_MQTT) continue;
+            if (!(paired & (1u << i))) continue;
             runtime[i].view.observed = false;
             runtime[i].next_probe = 0;
         }
@@ -1102,9 +1124,10 @@ esp_err_t installation_ha(const home_settings *settings, bool keep_token)
     const bool same_host = !strcmp(settings->endpoint.ip, state.home.endpoint.ip) &&
         settings->endpoint.port == state.home.endpoint.port;
     const bool solar_bridge = state.solar.ip[0] && !state.solar.port;
-    bool used = solar_bridge || ha_valid_entity(state.grid.target.identity, HA_SENSOR);
+    unsigned paired = 0;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i)
-        used |= outlet_identity(state.settings.device[i].shelly.identity) == OUTLET_HA;
+        if (outlet_identity(state.settings.device[i].shelly.identity) == OUTLET_HA) paired |= 1u << i;
+    const bool used = paired || solar_bridge || ha_valid_entity(state.grid.target.identity, HA_SENSOR);
     if ((used && !same_host && state.home.endpoint.ip[0]) ||
         (keep_token && (!same_host || !state.home.endpoint.token[0]))) {
         unlock();
@@ -1113,7 +1136,10 @@ esp_err_t installation_ha(const home_settings *settings, bool keep_token)
     rollback = state;
     state.home = *settings;
     if (keep_token) strcpy(state.home.endpoint.token, rollback.home.endpoint.token);
-    if (used) energy_preview();
+    if (used) {
+        state.outlets_off &= ~paired;
+        energy_preview();
+    }
     const esp_err_t result = save();
     if (result == ESP_OK) {
         const uint32_t revision = home.revision + 1;
@@ -1122,7 +1148,7 @@ esp_err_t installation_ha(const home_settings *settings, bool keep_token)
         if (used) {
             clear_energy_commands();
             for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
-                if (outlet_identity(state.settings.device[i].shelly.identity) != OUTLET_HA) continue;
+                if (!(paired & (1u << i))) continue;
                 runtime[i].view.observed = false;
                 runtime[i].next_probe = 0;
             }
@@ -1808,13 +1834,11 @@ static bool solar_first_fresh(uint32_t now)
     return solar_reply_fresh(now) && (solar.reading.watts <= state.follow.reserve || solar_control_fresh(now));
 }
 
-static bool recently_off(unsigned i, uint32_t now)
+static bool confirmed_off(unsigned i)
 {
-    const device_runtime *device = &runtime[i];
-    const device_view *view = &device->view;
-    return view->observed && !view->outlet.on && network_online() && device->connection_epoch == network_epoch() &&
-        now - view->outlet_time <= SOURCE_GRACE_SECONDS && device->pending != DISPATCH_ON &&
-        !(state.hold_on & (1u << i)) && !testing_outlet(i);
+    const unsigned bit = 1u << i;
+    return (state.outlets_off & bit) && !(state.hold_on & bit) && runtime[i].pending != DISPATCH_ON &&
+        state.test_armed != i + 1 && !testing_outlet(i);
 }
 
 static void accrue_solar_credit(uint32_t now)
@@ -1838,7 +1862,7 @@ static void accrue_solar_credit(uint32_t now)
         if (!state.settings.device[i].shelly.ip[0]) continue;
         const device_runtime *device = &runtime[i];
         if (!fresh(device, now)) {
-            if (recently_off(i, now)) continue;
+            if (confirmed_off(i)) continue;
             return;
         }
         if (!device->view.outlet.on) continue;
@@ -1887,14 +1911,15 @@ static void solar_shed_status(dispatch_inputs *in, bool powered)
     power->shed_needs_reading = !tracking || solar.at <= solar.low_since;
 }
 
-static bool generation_load(dispatch_inputs *in, unsigned i, const dispatch_outlet *outlet, uint32_t now)
+static bool generation_load(dispatch_inputs *in, unsigned i, const dispatch_outlet *outlet, uint32_t now,
+                            bool retained_off)
 {
     if (!outlet->present) return true;
     dispatch_generation *solar_power = &in->solar;
     const device_runtime *device = &runtime[i];
     const uint16_t expected = startup_watts(i, state.follow.start_watts[i]);
     solar_power->start_watts[i] = expected;
-    if (!outlet->fresh) return false;
+    if (!outlet->fresh) return retained_off;
     if (outlet->on) {
         if (!device->view.outlet.power_known) return false;
         const double watts = device->view.outlet.watts;
@@ -1975,8 +2000,6 @@ static dispatch_inputs inputs(uint32_t now, time_t utc_now)
         }
     }
     bool powered = false;
-    bool running_load_known = true, gap_accounting_valid = in.accounting_valid;
-    uint32_t unobserved_watts = 0, unobserved_watt_seconds = 0;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
         const device_runtime *device = &runtime[i];
         const bool present = state.settings.device[i].shelly.ip[0];
@@ -1989,31 +2012,15 @@ static dispatch_inputs inputs(uint32_t now, time_t utc_now)
             now - device->view.miner_time <= OBSERVATION_TTL) in.productive_mask |= 1u << i;
         in.solar_off_since[i] = device->solar_off_since;
         const slot_coordination *slot = &state.coordination[i];
-        const bool load_known = generation_load(&in, i, &in.outlet[i], now);
-        const bool retained_off = present && !in.outlet[i].fresh && recently_off(i, now);
-        in.solar.load_known &= load_known;
-        running_load_known &= load_known || retained_off;
-        if (retained_off) {
-            unobserved_watts += DISPATCH_METER_CHANNEL_WATTS;
-            unobserved_watt_seconds += DISPATCH_METER_CHANNEL_WATTS * (now - device->view.outlet_time);
-        }
+        const bool retained_off = present && !in.outlet[i].fresh && confirmed_off(i);
+        in.solar.load_known &= generation_load(&in, i, &in.outlet[i], now, retained_off);
         powered |= present && in.outlet[i].fresh && in.outlet[i].on;
         const bool override = utc_now && slot->override_until > (uint64_t)utc_now;
         in.priority[i] = override && slot->mode == OVERRIDE_PREFER ? UINT8_MAX : slot->priority;
         if (override && slot->mode == OVERRIDE_HOLD) in.manual_hold_mask |= 1u << i;
         if (utc_now && slot->recovery_until > (uint64_t)utc_now) in.recovery_hold_mask |= 1u << i;
-        if (present) {
-            const bool anchored = meter_current(i, in.outlet[i].fresh || retained_off, utc_now, state.budget.day);
-            in.accounting_valid &= anchored && in.outlet[i].fresh;
-            gap_accounting_valid &= anchored;
-        }
-    }
-    in.solar.load_retained = running_load_known && unobserved_watts != 0;
-    if (in.solar.bridge.daylight && in.solar.load_retained &&
-        (gap_accounting_valid || !in.policy.daily_allowance_millicents)) {
-        // If there is a solar shortfall, reserve for possible unseen draw while buying power.
-        in.solar.bridge.unobserved_watts = unobserved_watts;
-        in.solar.bridge.unobserved_watt_seconds = unobserved_watt_seconds;
+        if (present && !retained_off)
+            in.accounting_valid &= meter_current(i, in.outlet[i].fresh, utc_now, state.budget.day);
     }
     if (grid_source) {
         const int32_t conservative = grid.previous_watts > grid.watts ? grid.previous_watts : grid.watts;
@@ -2059,7 +2066,7 @@ static void update_daylight_bridge(uint32_t now)
         reason = dispatch_paid_permission(&in);
         const bool same_day = state.bridge_started &&
             dispatch_solar_day(state.bridge_started, state.daylight.longitude_e4) == daylight_cache.day;
-        const bool recovered = in.solar.fresh && in.solar.sustained && dispatch_running_load_known(&in.solar) &&
+        const bool recovered = in.solar.fresh && in.solar.sustained && in.solar.load_known &&
             in.solar.running_watts && dispatch_solar_headroom(&in.solar) >= 0;
         active = in.solar.bridge.daylight && !recovered && reason == DISPATCH_DAYLIGHT_BRIDGE;
         const bool opening = !same_day && in.solar.bridge.daylight && reason == DISPATCH_DAYLIGHT_BRIDGE;
@@ -2368,11 +2375,14 @@ static void finish_power_test(uint32_t now)
     const unsigned slot = power_test.slot;
     const dispatch_power_test_result previous = state.power_test[slot];
     const uint8_t armed = state.test_armed;
+    const uint8_t previous_off = state.outlets_off;
     state.test_armed = 0;
     if (power_test.outcome == POWER_TEST_COMPLETE) state.power_test[slot] = power_test.result;
+    if (armed) state.outlets_off |= 1u << slot;
     if (armed && save() != ESP_OK) {
         state.test_armed = armed;
         state.power_test[slot] = previous;
+        state.outlets_off = previous_off;
         power_test.next_save = now + RETRY_SECONDS;
         dirty = true;
         return;
@@ -2400,9 +2410,12 @@ static void power_test_tick(uint32_t now)
             return;
         }
         if (now < next_start || now < next_energy_change) return;
+        const uint8_t previous_off = state.outlets_off;
         state.test_armed = slot + 1;
+        state.outlets_off &= ~(1u << slot);
         if (save() != ESP_OK) {
             state.test_armed = 0;
+            state.outlets_off = previous_off;
             dirty = true;
             stop_power_test(POWER_TEST_FAILED, "The controller could not save the test before switching.");
             return;
@@ -2640,7 +2653,7 @@ static operation_next next_operation(const dispatch_inputs *in, const dispatch_d
             consider_next(&next, NEXT_PAID_OPEN, DISPATCH_LIMIT, until_minute(in->operating.paid_start, minute, utc));
             consider_next(&next, NEXT_PAID_CLOSE, DISPATCH_LIMIT, until_minute(in->operating.paid_end, minute, utc));
         }
-        if (in->source_grace && (!in->solar.fresh || !dispatch_running_load_known(&in->solar)))
+        if (in->source_grace && (!in->solar.fresh || !in->solar.load_known))
             consider_next(&next, NEXT_SOURCE_GRACE_END, DISPATCH_LIMIT,
                           SOURCE_GRACE_SECONDS + 1 - (in->now - last_usable_power));
         for (unsigned i = 0; i < DISPATCH_RATE_WINDOWS; ++i) {
@@ -2766,7 +2779,7 @@ void installation_read(installation_view *view)
             view->energy.sunset_minute = sunset;
         } else view->energy.daylight_kind = DAYLIGHT_UNKNOWN;
     }
-    if (in.solar.configured && in.solar.fresh && dispatch_running_load_known(&in.solar)) {
+    if (in.solar.configured && in.solar.fresh && in.solar.load_known) {
         view->energy.solar_covered_watts = dispatch_solar_coverage(in.solar.production, in.solar.reserve, in.solar.running_watts);
     }
     view->energy.grid.reserve = state.grid.reserve;
@@ -2960,12 +2973,14 @@ static bool meter_recovery_credit(unsigned index, const shelly_sample *sample, u
             continue;
         }
         const unsigned on = last->status & (TIMELINE_OUTLET_ON | TIMELINE_OUTLET_OFF);
-        if (last->identity != installation_equipment_identity(configured) || !on || last->paid_mwh ||
+        if (last->identity != installation_equipment_identity(configured) || last->paid_mwh) return true;
+        if (i != index && confirmed_off(i) && !(on & TIMELINE_OUTLET_ON) && !last->maximum) continue;
+        if (!on ||
             last->observations < TIMELINE_SECONDS / (2 * POLL_SECONDS) || last->maximum > DISPATCH_METER_CHANNEL_WATTS)
             return true;
         historical_draw += last->maximum;
         const bool fresh_reading = i == index || fresh(&runtime[i], now);
-        if (!fresh_reading && !recently_off(i, now)) {
+        if (!fresh_reading) {
             ready = false;
             continue;
         }
@@ -3227,12 +3242,16 @@ static void observation(unsigned index, shelly_result result, const shelly_sampl
         v->outlet = *outlet;
         v->observed = true;
         v->outlet_time = now;
+        if (outlet->on) remember_outlet_off(index, false);
+        else if (d->pending != DISPATCH_ON && !(state.hold_on & (1u << index)) && !testing_outlet(index))
+            remember_outlet_off(index, true);
     } else if (outlet_update) {
         if (was_fresh) {
             record(index, EVENT_OUTLET_LOST);
         }
         d->startup_tracking = false;
         if (!same_connection || result == SHELLY_IDENTITY) v->observed = false;
+        if (result == SHELLY_IDENTITY) remember_outlet_off(index, false);
     }
     if (outlet_update) v->outlet_result = result;
     if (miner && (!v->miner_polled || v->miner.responding != miner->responding) && (miner->responding || !work_paused)) {
@@ -3333,15 +3352,18 @@ static bool try_command(unsigned i, uint32_t now, dispatch_action desired,
     // allowance between an accepted command and its observed confirmation.
     const uint16_t previous_attempts = state.attempt_counts;
     const uint8_t previous_on = state.hold_on;
+    const uint8_t previous_off = state.outlets_off;
     state.attempt_counts = (state.attempt_counts & ~(3u << (2 * i))) | ((d->tries + 1) << (2 * i));
     if (action == DISPATCH_ON) {
         state.hold_on |= 1u << i;
+        state.outlets_off &= ~(1u << i);
     } else {
         state.hold_on &= ~(1u << i);
     }
     if (save() != ESP_OK) {
         state.attempt_counts = previous_attempts;
         state.hold_on = previous_on;
+        state.outlets_off = previous_off;
         dirty = true;
         return false;
     }
@@ -4964,6 +4986,11 @@ void installation_start(void)
         state.activity_generation = state.activity_generation_tag = 0;
     }
     if (state.solar_history_tag != SOLAR_HISTORY_TAG) state.solar_history_from = 0;
+    if (state.outlets_off_tag != OUTLETS_OFF_TAG) {
+        state.outlets_off_tag = OUTLETS_OFF_TAG;
+        state.outlets_off = 0;
+    }
+    saved_outlets_off = state.outlets_off;
     timeline_start(state.activity_generation);
     if (!equipment_writes_allowed() && (state.enabled || state.test_armed || state.hold_mask ||
         state.hold_on || state.attempt_counts || state.evaluation.active)) {
@@ -4976,6 +5003,7 @@ void installation_start(void)
     const uint64_t grid_revision = grid_profile_revision(state.grid.target.identity);
     if (state.profile_revision != revision || state.grid_profile_revision != grid_revision) {
         energy_preview();
+        if (state.profile_revision != revision) state.outlets_off = 0;
         state.profile_revision = revision;
         if (state.grid_profile_revision != grid_revision) {
             state.grid.direction_verified = false;
