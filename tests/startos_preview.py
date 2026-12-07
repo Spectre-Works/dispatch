@@ -152,6 +152,7 @@ def broker_tls(directory):
 
 
 def parity(build, directory):
+    subprocess.run((build / "dispatch-atom-replay", directory / "pause", "pause"), check=True)
     outputs = []
     for edition in ("atom", "startos"):
         replay = build / f"dispatch-{edition}-replay"

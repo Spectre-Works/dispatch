@@ -416,8 +416,6 @@ main:has(#dashboard[hidden]) .workspace-nav{display:none}
 .command-copy h3{font-size:clamp(2.35rem,4.2vw,4.35rem);max-width:16ch;line-height:1.03;letter-spacing:-.055em;text-wrap:balance}
 .command-copy>p{max-width:43ch}
 .command-copy .row{align-items:start}
-#review-outlets{background:var(--primary);color:var(--deep);border-color:var(--primary)}
-#review-outlets:hover{background:white;color:var(--deep)}
 .schedule-desk{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
 #saved-operating-plan{margin:0;border:0;background:transparent;padding:.9rem 1rem .25rem}
 #saved-operating-plan h3{margin:0;font-size:1.12rem}
@@ -715,17 +713,18 @@ main:has(#dashboard[hidden]) .workspace-nav{display:none}
     <section class="command" aria-labelledby="state">
       <div class="command-copy">
         <div id="mode" class="mode"></div>
-        <h3 id="state"></h3>
+        <h3 id="state" tabindex="-1"></h3>
         <p id="control-description"></p>
         <p id="guidance"></p>
         <div class="row">
-          <button id="review-outlets" type="button" hidden>Review outlet actions</button>
           <details class="pause-menu" id="pause-menu"><summary>Pause operation</summary>
-            <p id="pause-help"></p>
+            <p id="pause-help">DISPATCH requests that outlets turn off. Choose when automatic control can resume.</p>
             <label>Pause duration<select id="minutes"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="indefinite">Until I resume</option></select></label>
             <button id="pause" type="button" aria-describedby="pause-help">Start pause</button>
           </details>
-          <button id="resume" type="button" hidden>End pause</button>
+          <button id="resume" type="button" class="primary" aria-describedby="control-description" hidden></button>
+          <button id="control" type="button" aria-describedby="control-description guidance" hidden></button>
+          <button id="review-outlets" type="button" class="subtle" hidden>Review outlet actions</button>
           <button id="clock-shortcut" type="button" hidden>Clock settings</button>
           <button id="meter-shortcut" type="button" hidden>Recover meter gap</button>
         </div>
@@ -772,10 +771,9 @@ main:has(#dashboard[hidden]) .workspace-nav{display:none}
           <tbody id="preview-outlets"></tbody>
         </table>
         <div class="outlet-controls row">
-          <button id="control" type="button" aria-describedby="outlet-description" hidden></button>
+          <button type="button" id="operation-shortcut" class="subtle" hidden>Back to operation controls</button>
           <button type="button" id="overview-edit-plan" class="subtle" hidden>Edit operating plan</button>
         </div>
-        <p id="outlet-message" class="action-message" role="status"></p>
       </section>
       <section class="command-budget" id="overview-budget" aria-labelledby="budget-heading" hidden>
         <h3 id="budget-heading">Paid electricity today</h3>
@@ -1569,7 +1567,7 @@ function showLogin() {
   el('import-preview').hidden = true;
   el('lock').hidden = true;
   el('connection-status').hidden = true;
-  for (const id of ['operation-message', 'outlet-message', 'wifi-message']) el(id).textContent = '';
+  for (const id of ['operation-message', 'wifi-message']) el(id).textContent = '';
   openView('overview');
   el('config').reset();
   el('notification-form').reset();
@@ -1822,7 +1820,6 @@ function renderFirstRun() {
   const continueButton = el('setup-continue');
   continueButton.textContent = action;
   continueButton.dataset.stage = stage;
-  el('review-outlets').hidden = state.enabled || !devices.length || state.planReady === false || stage === 'preview';
   const firstRun = el('first-run');
   firstRun.hidden = !devices.length || (stage === 'complete' && !firstRunExpanded);
   const toggle = el('toggle-first-run');
@@ -1897,8 +1894,9 @@ function renderNext() {
     label = 'When storage is available';
     detail = 'DISPATCH will reevaluate after it can save state.';
   } else if (state.pauseIndefinite) {
-    label = 'When you resume';
-    detail = 'Normal rules are reevaluated when you end this pause.';
+    label = state.enabled ? 'When you resume' : 'When the pause ends';
+    detail = state.enabled ? 'DISPATCH checks the latest readings against the operating plan.' :
+      'The operating plan stays in Preview.';
   } else if (!state.devices.some(d => d.ip)) {
     label = 'When an outlet is paired';
     detail = 'Pair equipment to start observing your installation.';
@@ -2364,13 +2362,15 @@ function renderEnergy() {
   el('energy-miners').textContent = reading(observed.length ? observed.reduce((watts, {d}) => watts + d.watts, 0) : null, 'W');
   el('energy-miner-age').textContent = observed.length + ' of ' + devices.length + ' paired outlets reporting power';
   el('energy-policy').textContent = mode;
-  el('energy-control-state').textContent = state.enabled ? 'Outlet control enabled' : 'Preview · Proposed actions';
+  el('energy-control-state').textContent = state.paused ? 'Paused · Proposed actions after the pause' :
+    state.enabled ? 'Outlet control enabled' : 'Preview · Proposed actions';
   renderPlanEnergy(follow, grid);
   const rows = devices.map(({d, i}) => {
     const row = entry('div', '', 'fleet-line');
     const equipment = entry('div', '');
-    const preset = presetDecisionText(d);
-    equipment.append(entry('strong', deviceLabel(i)), entry('small', preset || d.reason, 'muted'));
+    const {action, reason} = state.paused ? d.afterPause : d;
+    const preset = state.paused ? '' : presetDecisionText(d);
+    equipment.append(entry('strong', deviceLabel(i)), entry('small', preset || reason, 'muted'));
     if (!preset && state.operating.preset[i] === PRESET_SOLAR && d.presetEfficiency)
       equipment.append(entry('small', solarPresetReadiness(d), 'muted'));
     if (follow.expected?.[i]) equipment.append(entry('small',
@@ -2378,7 +2378,7 @@ function renderEnergy() {
     if (d.solarRestartSeconds) equipment.append(entry('small',
       'Restart lockout · ' + timerText(d.solarRestartSeconds) + ' remaining', 'muted'));
     row.append(entry('span', '', d.outlet === true ? 'signal-dot lit' : 'signal-dot'),
-      equipment, entry('span', preset ? 'Preset adjustment' : d.action, 'chip'));
+      equipment, entry('span', preset ? 'Preset adjustment' : action, 'chip'));
     return row;
   });
   el('energy-decisions').replaceChildren(...(rows.length ? rows : [entry('p', 'Pair miner outlets to see decisions.', 'muted')]));
@@ -2607,13 +2607,14 @@ function renderPlanTimeline(plan, node) {
 }
 
 function renderOutletDecisions() {
-  const preview = !state.enabled;
+  const preview = !state.enabled || state.paused;
   const stale = statusIsStale();
   const heading = preview ? 'Outlet Preview' : 'Outlet decisions';
-  const actionHeading = preview ? 'Proposed action' : 'Policy decision';
+  const actionHeading = state.paused && state.enabled ? 'If resumed now' : preview ? 'Proposed action' : 'Policy decision';
   const mapped = state.devices.filter(d => d.ip && hasMapping(d));
   const description = stale ? 'Last known readings and decisions. Controls are available again after the next successful poll.' :
     preview && !mapped.length ? 'Confirm an outlet mapping in Equipment to review eligible actions.' :
+    state.paused && state.enabled ? 'These are the plan’s proposed actions based on current readings. During the pause, DISPATCH requests that outlets turn off.' :
     preview && state.planReady === false ? 'Save an operating plan before enabling outlet control.' :
     preview && !state.clock ? 'Outlet control needs a synchronized installation clock.' :
     preview && !mapped.some(d => d.outlet != null) ? 'Outlet control needs a fresh reading from a mapped outlet.' :
@@ -2627,17 +2628,18 @@ function renderOutletDecisions() {
 function renderOutletRows() {
   const body = el('preview-outlets');
   const devices = state.devices.flatMap((d, slot) => d.ip ? [{d, slot}] : []);
-  const preview = !state.enabled;
+  const preview = !state.enabled || state.paused;
   el('outlet-table').hidden = !devices.length;
   el('overview-edit-plan').hidden = state.planReady !== false;
   el('preview-decisions').hidden = !devices.length;
   const follow = state.energy?.follow || {};
   const rows = devices.map(({d, slot}) => {
     const unmapped = preview && !hasMapping(d);
-    const preset = presetDecisionText(d);
+    const {action: proposed, reason: explanation} = state.paused ? d.afterPause : d;
+    const preset = state.paused ? '' : presetDecisionText(d);
     const action = unmapped ? 'Confirm mapping' : preview && preset ? 'Adjust power preset' :
-      d.action === 'Keep state' ? 'Keep outlet as is' : d.action;
-    let reason = unmapped ? 'Verify what this outlet powers in Equipment.' : preview && preset ? preset : d.reason;
+      proposed === 'Keep state' ? 'Keep outlet as is' : proposed;
+    let reason = unmapped ? 'Verify what this outlet powers in Equipment.' : preview && preset ? preset : explanation;
     if (!preview && d.outlet === true && d.watts != null && follow.paidWatts > 0 && follow.runningWatts > 0) {
       const attributed = Math.round(follow.paidWatts * d.watts / follow.runningWatts);
       if (attributed) reason += '. ' + attributed + ' W attributed to paid power';
@@ -2646,9 +2648,11 @@ function renderOutletRows() {
       reason += '. Up to ' + Math.ceil(follow.daylight.seconds / 60) + ' min left in this gap';
     }
     if (!preview && preset) reason += ' · ' + preset;
-    return {slot, action, reason, outlet:d.outlet, name:deviceLabel(slot), watts:d.watts, pending:!preview && d.pending,
+    const pending = !state.enabled || !d.pending ? '' :
+      state.paused ? 'Awaiting shutdown confirmation' : 'Awaiting outlet confirmation';
+    return {slot, action, reason, outlet:d.outlet, name:deviceLabel(slot), watts:d.watts, pending,
       test:!preview && d.outlet === false && /Startup draw is unknown/.test(d.reason),
-      changes:!unmapped && (d.action !== 'Keep state' || !!preset)};
+      changes:!unmapped && (proposed !== 'Keep state' || !!preset)};
   });
   const changes = rows.filter(row => row.changes);
   const fingerprint = JSON.stringify(rows);
@@ -2671,11 +2675,11 @@ function renderOutletRows() {
     const status = entry('strong', outlet == null ? 'Unavailable' : outletLabel({outlet}), 'outlet-state');
     status.dataset.outlet = outlet == null ? 'unknown' : outlet ? 'on' : 'off';
     readingCell.append(status, entry('small', reading(watts, 'W'), 'muted outlet-watts'));
+    if (pending) readingCell.append(entry('small', pending, 'warn'));
     const decision = entry('td', '');
     const decisionTitle = entry('strong', action, 'outlet-action');
     decisionTitle.dataset.change = String(changes);
     decision.append(decisionTitle, entry('small', reason, 'muted'));
-    if (pending) decision.append(entry('small', 'Awaiting outlet confirmation', 'warn'));
     if (test) {
       const button = entry('button', 'Teach running power', 'subtle');
       button.type = 'button';
@@ -3858,6 +3862,9 @@ function updateInstallation() {
 function paint(next) {
   const initial = !state;
   const activityCleared = state && state.activityGeneration !== next.activityGeneration;
+  if (!busy && state && (state.paused !== next.paused || state.enabled !== next.enabled)) {
+    el('operation-message').textContent = '';
+  }
   state = next;
   if (activityCleared) {
     clearActivityData();
@@ -3894,7 +3901,7 @@ function paint(next) {
     fillNotifications();
   }
   const changes = renderOutletRows();
-  const changeKind = state.enabled ? 'Planned' : 'Proposed';
+  const changeKind = state.enabled && !state.paused ? 'Planned' : 'Proposed';
   const changeSummary = changes.length === 1
     ? changeKind + ' action · ' + changes[0].action + ' · ' + changes[0].name
     : changes.length ? changes.length + ' ' + changeKind.toLowerCase() + ' equipment changes.'
@@ -3910,7 +3917,8 @@ function paint(next) {
   const savings = state.today?.solarSavingsCents;
   el('budget-savings').hidden = !(state.today?.metered && (planSource() || savings > 0));
   el('budget-savings').textContent = fmt(savings ?? 0, 3) + '¢ estimated solar savings today';
-  el('connection-status').dataset.operatingHeadline = state.pauseIndefinite ? 'Paused until you resume' :
+  el('connection-status').dataset.operatingHeadline = state.pauseIndefinite ?
+    (state.enabled ? 'Paused until you resume' : 'Pause is active') :
     state.paused ? (state.pauseSeconds && state.time?.synchronized ? 'Paused · ' + Math.ceil(state.pauseSeconds / 60) + ' min remaining' : 'Paused') :
     state.storageError ? 'Storage error' : !state.clock ? clockHeading : budgetBlocked ? 'Electricity accounting incomplete' :
     state.quietActive ? 'Quiet Hours' : !state.devices.some(d => d.ip) ? 'Set up your installation' :
@@ -3927,13 +3935,15 @@ function paint(next) {
     (presentTime.synchronized ? 'Using the StartOS system clock.' : 'Waiting for a valid StartOS system clock.') : presentTime.synchronized
     ? 'Synchronized · last NTP update ' + duration(presentTime.syncAge) + ' ago.'
     : timeProblem;
+  const paired = state.devices.filter(d => d.ip);
+  const mapped = paired.filter(d => hasMapping(d));
   el('guidance').textContent = state.storageError ? 'Switching is suspended until settings can be saved.' :
-    state.pauseIndefinite ? 'Resume when you’re ready. DISPATCH will check your operating plan again.' :
-    state.paused ? 'DISPATCH will hold operation until the pause ends.' :
     !state.clock ? timeProblem :
-    !state.devices.some(d => d.ip) || state.planReady === false ? '' :
+    !paired.length || state.planReady === false ? '' :
+    !state.enabled && !mapped.length ? 'Confirm an outlet mapping in Equipment to review eligible actions.' :
+    !state.enabled && !mapped.some(d => d.outlet != null) ? 'Wait for a fresh reading from a mapped outlet before enabling control.' :
     budgetBlocked ? 'A meter gap blocks paid operation. Solar can still run when estimated coverage is sufficient.' :
-    changeSummary;
+    state.paused && state.enabled ? 'If resumed now · ' + changeSummary : changeSummary;
   const paidToday = paidTodayText();
   el('budget-value').textContent = paidToday;
   el('budget').textContent = (state.allowance ? 'of ' + fmt(state.allowance, 3) + '¢ allowance' : 'No spending limit') +
@@ -3953,18 +3963,8 @@ function paint(next) {
     state.quietActive ? 'Quiet Hours are active. See What happens next for the next reevaluation.' :
     'Quiet Hours ' + timeText(quiet.start) + '–' + timeText(quiet.end) + ' local time.' +
       (state.clock ? '' : ' Waiting for clock synchronization.');
-  const paired = state.devices.filter(d => d.ip);
-  const mapped = paired.some(d => hasMapping(d));
   el('overview-budget').hidden = !paired.length;
   el('overview-stats').hidden = !paired.length;
-  el('control').hidden = startosPreview || ((!mapped || state.planReady === false) && !state.enabled);
-  el('pause-menu').hidden = !mapped || state.paused;
-  el('pause-help').textContent = state.enabled ?
-    'Requests that paired outlets turn off for the selected duration.' :
-    'Previews a pause for the selected duration. Switching requires outlet control.';
-  el('control').textContent = state.enabled ? 'Return to Preview' : 'Enable outlet control';
-  el('control').className = state.enabled ? '' : 'primary';
-  el('resume').hidden = !state.paused;
   renderEquipment();
   renderFirstRun();
   renderNext();
@@ -4009,17 +4009,31 @@ function renderConnection() {
     duration(Math.max(0, Math.floor((Date.now() - lastStatusAt) / 1000))) + ' ago';
   el('control').disabled = stale || (!state.enabled && (state.planReady === false || !state.clock ||
     !state.devices.some(d => d.outlet != null && hasMapping(d))));
+  el('control').hidden = startosPreview || state.paused ||
+    (!state.enabled && (state.planReady === false || !state.devices.some(d => d.ip && hasMapping(d))));
+  el('control').textContent = state.enabled ? 'Return to Preview' : 'Enable outlet control';
+  el('control').className = state.enabled ? 'subtle' : 'primary';
+  el('pause-menu').hidden = startosPreview || !state.enabled || state.paused;
+  el('resume').hidden = !state.paused;
+  el('resume').textContent = state.enabled ? 'Resume operation' : 'End pause';
   el('pause').disabled = el('resume').disabled = stale;
+  el('review-outlets').hidden = (state.enabled && !state.paused) || el('preview-decisions').hidden || state.planReady === false;
+  el('review-outlets').className = startosPreview ? 'primary' : 'subtle';
+  el('operation-shortcut').hidden = el('resume').hidden && (state.enabled || el('control').hidden);
   const headline = stale ? 'Last known installation status' : indicator.dataset.operatingHeadline;
   if (el('state').textContent !== headline) el('state').textContent = headline;
   const mode = el('mode');
-  const modeText = state.enabled ? 'Control enabled' : 'Preview mode';
+  const modeText = state.paused ? 'Paused' : state.enabled ? 'Control enabled' : 'Preview mode';
   const displayedMode = (stale ? 'Last known · ' : '') + modeText;
   if (mode.textContent !== displayedMode) mode.textContent = displayedMode;
-  mode.classList.toggle('active', state.enabled);
+  mode.classList.toggle('active', state.enabled && !state.paused);
   mode.dataset.stale = String(stale);
   mode.dataset.paused = String(state.paused);
   const description = stale ? 'The controller will retry automatically. Check the connection if readings stay unavailable.' :
+    state.paused ? (state.enabled ?
+      'DISPATCH requests that outlets turn off and keeps previewing the plan. ' +
+      (state.pauseIndefinite ? 'Resume to let the plan switch outlets again.' : 'Automatic control resumes when the timer ends.') :
+      'The operating plan stays in Preview after the pause ends. Enable outlet control when you’re ready to switch.') :
     state.enabled ? 'DISPATCH can switch paired outlets under your operating plan.' :
     'DISPATCH proposes actions while you keep manual control of your outlets.';
   if (el('control-description').textContent !== description) el('control-description').textContent = description;
@@ -4825,9 +4839,9 @@ el('config').onsubmit = async event => {
     fillForm();
     fillEnergyForms();
     openStep('plan');
-    if (el('preview-decisions').hidden) jumpTo('overview');
-    else openOutletPreview();
-    el(el('preview-decisions').hidden ? 'operation-message' : 'outlet-message').textContent = 'Operating plan saved. Preview is active.';
+    jumpTo('overview');
+    el('operation-message').textContent = state.paused ? 'Operating plan saved. Outlet control requires approval after the pause.' :
+      'Operating plan saved. Preview is active.';
   }
 };
 el('control').onclick = async () => {
@@ -4836,9 +4850,9 @@ el('control').onclick = async () => {
   const gap = state.allowance && state.meterGap ?
     ' The meter gap blocks paid operation. Running miners need enough solar coverage to stay on.' : '';
   if (enabling && !confirm('Allow DISPATCH to switch the configured outlets under this policy?' + gap)) return;
-  const saved = await change('action', {mode:enabling ? 'enable' : 'preview'}, 'outlet-message');
-  if (saved && state.enabled === enabling) el('outlet-message').textContent = enabling ?
-    'Outlet control enabled.' : 'Preview is active. New automatic outlet switches are suspended.';
+  const saved = await change('action', {mode:enabling ? 'enable' : 'preview'}, 'operation-message');
+  if (saved && state.enabled === enabling) el('operation-message').textContent = enabling ?
+    'Outlet control enabled.' : 'Preview is active. DISPATCH leaves outlets in their current state.';
 };
 el('pause').onclick = async () => {
   if (busy) return;
@@ -4852,11 +4866,14 @@ el('pause').onclick = async () => {
 };
 el('resume').onclick = async () => {
   if (await change('action', {mode:'resume'}, 'operation-message') && !state.paused) {
-    el('operation-message').textContent = 'Pause ended. DISPATCH is reevaluating the operating plan.';
-    el('pause-menu').querySelector('summary').focus();
+    el('operation-message').textContent = state.enabled ?
+      'Operation resumed. DISPATCH is following your operating plan.' : 'Pause ended. Preview is active.';
+    if (state.enabled) el('pause-menu').querySelector('summary').focus();
+    else (el('control').hidden || el('control').disabled ? el('state') : el('control')).focus();
   }
 };
 el('review-outlets').onclick = openOutletPreview;
+el('operation-shortcut').onclick = () => jumpTo('overview', 'state');
 el('attention-shortcut').onclick = () => jumpTo('overview', 'attention');
 el('configure-equipment').onclick = () => {
   openStep('pair');

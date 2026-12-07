@@ -2923,6 +2923,10 @@ void installation_read(installation_view *view)
     } else if (power_job.pending && power_job.source == POWER_SOLAR_RESTORE) {
         view->device[power_job.slot].preset_request = PRESET_RESTORE_SOLAR;
     }
+    if (in.paused) {
+        in.paused = false;
+        decide(&in, view->resume_decision, utc);
+    }
     memcpy(view->days, state.days, sizeof(state.days));
     memcpy(view->solar_days, state.solar_days, sizeof(state.solar_days));
     memcpy(view->preset_days, state.preset_days, sizeof(state.preset_days));

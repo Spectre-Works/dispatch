@@ -163,6 +163,14 @@ static void equipment_name_status(httpd_req_t *request, const char *name)
 
 static void preset_totals_status(httpd_req_t *request, const dispatch_preset_totals *totals);
 
+static const char *decision_reason(dispatch_reason reason)
+{
+    if (reason == DISPATCH_CLOCK && snapshot.time_synchronized) {
+        return snapshot.local_day ? "Aligning the electricity budget date" : "Check the installation time zone";
+    }
+    return dispatch_explanation(reason);
+}
+
 static void device_status(httpd_req_t *request, unsigned i)
 {
     const device_view *device = &snapshot.device[i];
@@ -174,10 +182,6 @@ static void device_status(httpd_req_t *request, unsigned i)
         [SHELLY_PROTOCOL] = "Invalid or unsupported reply",
         [SHELLY_IDENTITY] = "Device ID does not match",
     };
-    const char *reason = dispatch_explanation(device->decision.reason);
-    if (device->decision.reason == DISPATCH_CLOCK && snapshot.time_synchronized) {
-        reason = snapshot.local_day ? "Aligning the electricity budget date" : "Check the installation time zone";
-    }
     add(request, "%s{\"ip\":\"%s\",\"identity\":\"%s\",\"minerIp\":\"%s\","
         "\"outlet\":%s,\"outletStatus\":\"%s\",\"miner\":%s,\"summary\":%s,\"pending\":%s,",
         i ? "," : "", assoc->shelly.ip, assoc->shelly.identity, assoc->miner_ip,
@@ -185,7 +189,13 @@ static void device_status(httpd_req_t *request, unsigned i)
         device->observed || device->outlet_result != SHELLY_OK ? outlet_errors[device->outlet_result] : "Awaiting fresh sample",
         device->miner_polled ? truth(device->miner.responding) : "null",
         truth(device->miner.summary_available), truth(device->command_pending));
-    add(request, "\"action\":\"%s\",\"reason\":\"%s\"", action[device->decision.action], reason);
+    add(request, "\"action\":\"%s\",\"reason\":\"%s\"", action[device->decision.action],
+        decision_reason(device->decision.reason));
+    if (snapshot.paused && assoc->shelly.ip[0]) {
+        const dispatch_decision resume = snapshot.resume_decision[i];
+        add(request, ",\"afterPause\":{\"action\":\"%s\",\"reason\":\"%s\"}", action[resume.action],
+            decision_reason(resume.reason));
+    }
     add(request, ",\"outletKind\":%u,\"timedTest\":%s",
         (unsigned)outlet_identity(assoc->shelly.identity), truth(outlet_timed_test(assoc->shelly.identity) && device->outlet.power_known && device->outlet.energy_known));
     add(request, ",\"timelineId\":%u", installation_equipment_identity(assoc));

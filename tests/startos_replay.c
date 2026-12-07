@@ -374,10 +374,61 @@ static void reconcile_solar_meter(const char *scenario)
     }
 }
 
+static void pause_replay(void)
+{
+    state.settings.device[0].shelly = (shelly_target){
+        .ip = "10.241.0.1", .identity = "shellyplusplugsus-000000000001"};
+    state.first_run[0] = RUN_MAPPING;
+    state.plan_ready = true;
+    state.operating.paid_enabled = true;
+    state.follow.start_watts[0] = 500;
+    sample(10, 500, 1000000);
+    assert(installation_control(true) == ESP_OK);
+
+    assert(installation_pause(0, true) == ESP_OK);
+    installation_read(&view);
+    assert(view.enabled && view.paused && view.pause_indefinite);
+    assert(view.device[0].decision.action == DISPATCH_OFF && view.device[0].decision.reason == DISPATCH_PAUSED);
+    assert(view.resume_decision[0].action == DISPATCH_KEEP && view.resume_decision[0].reason == DISPATCH_PAID_COVERAGE);
+
+    const shelly_sample off = {.energy_known = true, .power_known = true, .total_mwh = 1000000};
+    elapsed += POLL_SECONDS;
+    observation(0, SHELLY_OK, &off, NULL, true, elapsed);
+    for (unsigned seconds = 0; seconds < DISPATCH_MIN_OFF; seconds += POLL_SECONDS) {
+        elapsed += POLL_SECONDS;
+        observation(0, SHELLY_OK, &off, NULL, true, elapsed);
+    }
+    installation_read(&view);
+    assert(!view.device[0].outlet.on && view.device[0].decision.action == DISPATCH_KEEP);
+    assert(view.resume_decision[0].action == DISPATCH_ON);
+    assert(installation_pause(0, false) == ESP_OK);
+    installation_read(&view);
+    assert(view.enabled && !view.paused && view.device[0].decision.action == DISPATCH_ON);
+
+    assert(installation_pause(900, false) == ESP_OK);
+    installation_read(&view);
+    assert(view.paused && view.enabled && view.pause_seconds == 900);
+    elapsed += 900;
+    expire_pause(replay_clock());
+    installation_read(&view);
+    assert(view.enabled && !view.paused);
+
+    assert(installation_pause(0, true) == ESP_OK);
+    assert(installation_control(false) == ESP_OK);
+    assert(installation_pause(0, false) == ESP_OK);
+    installation_read(&view);
+    assert(!view.enabled && !view.paused);
+    puts("Pause decisions, manual resume, timer expiry and return to Preview passed");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 || !preview_storage_open(argv[1])) return 1;
     installation_start();
+    if (!strcmp(argv[2], "pause")) {
+        pause_replay();
+        return 0;
+    }
     if (!strcmp(argv[2], "meter-checkpoint")) {
         checkpoint_solar_meter();
         return 0;

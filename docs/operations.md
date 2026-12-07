@@ -24,17 +24,27 @@ to clear its saved sign-in.
    The review shows example scenarios. **Outlet Preview** on Overview puts
    each outlet's reported state and power next to the proposed action and its reason.
    Select an equipment name to inspect that miner's readings, evidence, and controls.
-4. Select **Enable outlet control** below the outlet decisions after reviewing them.
+4. After reviewing **Outlet Preview**, select **Enable outlet control** in the
+   headline card on Overview.
    When safe to start a miner with unknown draw, use **Equipment → First-run
    power test** on a mapped, powered-off outlet that supports the timed test. The test can use part of
    your allowance. It runs the outlet for up to four minutes, confirms it is
    off, and records the peak and steady draw. You can instead enter a known
    startup estimate for the selected miner under **Settings → Equipment & plan → Pair equipment**.
 
-**Return to Preview** below **Outlet decisions** suspends new automation
-requests and leaves outlets at their observed states. With outlet control
-enabled, **Pause operation** requests that outlets turn off. You can pause
-for a set duration or until you resume. The indefinite pause survives a restart.
+## Pause or resume operation
+
+From the Overview headline card, select **Pause operation** to request that
+outlets turn off. Choose a duration or **Until I resume**. DISPATCH keeps
+reading equipment and shows the relay actions the operating plan would take
+under current conditions in **Outlet Preview**. Select **Resume operation**
+in the headline card to let the plan switch outlets again. A timed pause
+resumes control automatically. **Until I resume** survives a restart.
+
+Use **Return to Preview** in the headline card to suspend automatic switching
+and leave outlets in their current states. Saving a plan or pairing opens
+Preview and requires you to enable control again. If a pause is already
+active, **End pause** leaves the updated configuration in Preview for review.
 
 ## Set the operating plan
 

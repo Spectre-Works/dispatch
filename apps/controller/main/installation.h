@@ -246,6 +246,7 @@ typedef struct {
     dispatch_weekend_plan weekend;
     bool active_weekend;
     device_view device[DISPATCH_LIMIT];
+    dispatch_decision resume_decision[DISPATCH_LIMIT];
     history_event history[HISTORY_SIZE];
     dispatch_daily_evidence days[DISPATCH_EVIDENCE_DAYS];
     solar_daily_evidence solar_days[DISPATCH_EVIDENCE_DAYS];
