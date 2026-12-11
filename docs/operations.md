@@ -133,8 +133,10 @@ cost. Select an interval to inspect finer history when it is still available.
 In **Today → All equipment**, the paid total updates from the same
 meter readings as Overview. The chart and energy total update as intervals
 close. An equipment filter shows the selected equipment’s recorded intervals.
-Daily evidence remains available for seven days. Relay and preset changes
-are stored with original timestamps in a separate event log.
+Daily evidence remains available for seven days. The event log keeps the
+original timestamps of observed relay and preset changes. An interval with
+no fresh relay reading can show the last position confirmed in the chart’s
+time range. Missing meter readings still leave gaps in the power trace.
 
 Use **Activity → Electricity accounting → Clear activity history** to start
 a fresh record. It clears saved charts, events, daily reports, and today’s

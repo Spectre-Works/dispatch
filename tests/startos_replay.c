@@ -226,17 +226,17 @@ static void daylight_outlet_dropout(void)
     assert(decisions[2].action == DISPATCH_ON && decisions[2].reason == DISPATCH_SOLAR_START);
 
     sample(elapsed + 5, 700, 1000972);
+    timeline_flush_events();
+    const uint32_t events_before_miss = timeline_event_cursor();
     observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
     timeline_flush_events();
-    const uint32_t events_after_miss = timeline_event_cursor();
+    assert(timeline_event_cursor() == events_before_miss);
     timeline_event event;
-    assert(events_after_miss && timeline_event_read(events_after_miss - 1, &event));
-    assert(event.slot == 1 && event.kind == EVENT_OUTLET_LOST);
     update_solar_shed_timer(elapsed);
     update_daylight_bridge(elapsed);
     timeline_flush_events();
     assert(!bridge_active && !state.bridge_started && !paid_authority);
-    assert(timeline_event_cursor() == events_after_miss);
+    assert(timeline_event_cursor() == events_before_miss);
     sample(elapsed + 5, 700, 1001944);
     assert(!state.budget.used_nano_cents && !telemetry_miner(0)->paid_mwh);
     in = inputs(elapsed, replay_clock());
@@ -254,8 +254,8 @@ static void daylight_outlet_dropout(void)
     update_daylight_bridge(elapsed);
     timeline_flush_events();
     assert(bridge_active && state.bridge_started == (uint64_t)replay_clock() && paid_authority == TIMELINE_PAID_GAP);
-    assert(timeline_event_cursor() == events_after_miss + 1);
-    assert(timeline_event_read(events_after_miss, &event) && event.kind == EVENT_DAYLIGHT_BRIDGE_STARTED);
+    assert(timeline_event_cursor() == events_before_miss + 1);
+    assert(timeline_event_read(events_before_miss, &event) && event.kind == EVENT_DAYLIGHT_BRIDGE_STARTED);
     in = inputs(elapsed, replay_clock());
     in.used_nano_cents = 21900000000ULL;
     assert(dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_BUDGET);
@@ -294,6 +294,9 @@ static void daylight_outlet_dropout(void)
     ++runtime[1].connection_epoch;
     observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
     assert(confirmed_off(1) && inputs(elapsed, replay_clock()).solar.load_known);
+    observation(1, SHELLY_OK, &spare, NULL, true, elapsed);
+    timeline_flush_events();
+    assert(timeline_event_cursor() == before_long_outage + 1);
     assert(save() == ESP_OK && (saved_outlets_off & (1u << 1)));
     observation(1, SHELLY_IDENTITY, &spare, NULL, true, elapsed);
     observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
@@ -304,9 +307,14 @@ static void daylight_outlet_dropout(void)
     shelly_sample active = spare;
     active.on = true;
     active.watts = 500;
+    timeline_flush_events();
+    const uint32_t before_switch = timeline_event_cursor();
     observation(1, SHELLY_OK, &active, NULL, true, elapsed);
     observation(1, SHELLY_PROTOCOL, &spare, NULL, true, elapsed);
     assert(!confirmed_off(1) && !inputs(elapsed, replay_clock()).solar.load_known);
+    timeline_flush_events();
+    assert(timeline_event_cursor() == before_switch + 1);
+    assert(timeline_event_read(before_switch, &event) && event.kind == EVENT_OUTLET_ON && event.slot == 1);
     puts("An unreachable outlet last confirmed off leaves healthy outlets operating beyond the old timeout");
 }
 

@@ -2223,7 +2223,7 @@ function renderEquipment() {
       current.length + ' of ' + installed.length + ' outlets reporting watts'),
     labelValue('Energy recorded today', reading(state.today?.metered ? state.today.kwh : null, 'kWh', 3), 'Outlet meter deltas'),
     labelValue('Powered time today', duration(state.today?.poweredSeconds), 'Confirmed intervals across outlets'),
-    labelValue('Interruptions today', state.today == null ? '—' : fmt(state.today.interruptions, 0), 'Observed outlet or miner link losses'));
+    labelValue('Link losses today', state.today == null ? '—' : fmt(state.today.interruptions, 0), 'Outlet or miner readings lost'));
 }
 
 function openView(name) {
@@ -2789,7 +2789,7 @@ function renderReports() {
       entry('span', d.metered ? reading(d.kwh, 'kWh', 3) : 'No meter data'),
       cost,
       entry('span', duration(d.poweredSeconds) + ' powered'),
-      entry('span', d.interruptions + (d.interruptions === 1 ? ' interruption' : ' interruptions')));
+      entry('span', d.interruptions + (d.interruptions === 1 ? ' link loss' : ' link losses')));
     const efficiency = (d.presetEfficiency || []).flatMap((sample, slot) => sample ?
       [deviceLabel(slot) + ' ' + presetEfficiencyValue(sample.jth) + ' (' + duration(sample.seconds) + ')'] : []);
     if (efficiency.length) row.append(entry('p', 'Measured efficiency · ' + efficiency.join(' · '), 'daily-efficiency'));
@@ -2993,7 +2993,8 @@ function activityEquipment() {
 function activityValues(sample, filter) {
   return sample?.miners.flatMap((m, slot) => m && (!filter || activityMinerKey(slot, m[0]) === filter)
     ? [{slot, id:m[0], watts:m[1] < 0 ? null : m[1], paid:m[2] / 1000, cost:m[3] / 100,
-        reason:activityData.reasons[m[4]], flags:m[5], paidPermission:m[6] || 0, min:m[7], max:m[8], observations:m[9]}] : []) || [];
+        reason:m[4] ? activityData.reasons[m[4]] : '', flags:m[5], paidPermission:m[6] || 0,
+        min:m[7], max:m[8], observations:m[9]}] : []) || [];
 }
 
 function activitySpend(miners, sample) {
@@ -3015,18 +3016,32 @@ function activityPoints() {
   }
   const {from, to, latest, records} = activityData;
   const first = Math.floor(from / activityStep()), last = Math.ceil(to / activityStep());
+  const lastRelay = new Map();
   return Array.from({length:Math.max(0, last - first)}, (_, index) => {
     const at = (first + index) * activityStep();
     const sample = records.get(at);
     const miners = activityValues(sample, activityFilter);
+    for (const miner of miners) {
+      const key = activityMinerKey(miner.slot, miner.id);
+      miner.relay = miner.flags & activityFlags.on ? 'on' : miner.flags & activityFlags.off ? 'off' : '';
+      if (miner.relay) lastRelay.set(key, miner.relay);
+      else miner.lastRelay = lastRelay.get(key);
+    }
     return {at, sample, miners, spend:activitySpend(miners, sample), pending:first + index >= latest};
   });
 }
 
 function activityVisibleEvents() {
   if (activityData?.range !== activityRange) return [];
-  return activityData.events.filter(event => activityRange === 'week' || !activityFilter ||
-    !event.id || activityMinerKey(event.slot, event.id) === activityFilter);
+  const lastRelay = new Map();
+  return activityData.events.filter(event => {
+    const key = activityMinerKey(event.slot, event.id);
+    if (activityRange !== 'week' && activityFilter && event.id && key !== activityFilter) return false;
+    if (!event.relay) return true;
+    if (lastRelay.get(key) === event.relay) return false;
+    lastRelay.set(key, event.relay);
+    return true;
+  });
 }
 
 function activityCurrency(cents) {
@@ -3146,7 +3161,7 @@ function inspectActivity(points = activityPoints()) {
   const d = point?.daily, s = point?.sample;
   const context = [];
   if (weekly && d) {
-    context.push(duration(d.poweredSeconds) + ' powered', d.interruptions + (d.interruptions === 1 ? ' interruption' : ' interruptions'));
+    context.push(duration(d.poweredSeconds) + ' powered', d.interruptions + (d.interruptions === 1 ? ' link loss' : ' link losses'));
     if (d.metered) context.push(activityCurrency(d.cents) + ' estimated');
   } else if (s) {
     if (s.spent != null) {
@@ -3178,7 +3193,7 @@ function inspectActivity(points = activityPoints()) {
     const card = entry('div', '', 'activity-miner');
     const title = entry('strong', label);
     title.prepend(activitySwatch(activityColors.miners[m.slot]));
-    const status = m.flags & activityFlags.on ? 'Relay on' : m.flags & activityFlags.off ? 'Relay off' : 'Relay unobserved';
+    const status = m.relay ? 'Relay ' + m.relay : m.lastRelay ? 'Relay last confirmed ' + m.lastRelay : '';
     const mode = m.flags & 7;
     const working = point.sample?.productive & (1 << m.slot);
     card.append(title, entry('p', [equipment?.model && equipment.model !== label && equipment.model, status,

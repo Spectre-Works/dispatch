@@ -68,23 +68,36 @@ async function check() {
       slider.value = value;
       slider.dispatchEvent(new Event('input', { bubbles: true }));
     }, index);
-    // Inject boundary timestamps into the loaded history to exercise the real slider and card.
+    // Select intervals with an initial relay observation, a repeated observation and a switch.
     await page.evaluate(() => {
       const points = activityPoints();
+      const id = state.devices[0].timelineId;
+      const off = [id, 0, 0, 0, 0, activityFlags.off];
+      const unknown = [id, -1, 0, 0, 0, 0];
+      activityData.records.set(points[0].at, { miners: [off] });
+      activityData.records.set(points[1].at, { miners: [unknown] });
+      activityData.reasons[0] = 'Waiting for a fresh outlet observation';
       activityData.events = [
         { at: points[0].at, label: 'At selected start', slot: 8, id: 0, lane: 'bridge' },
+        { at: points[0].at + 1, label: 'Observed outlet off', slot: 0, id, lane: 'relay', relay: 'off' },
         { at: points[1].at, label: 'At selected end', slot: 8, id: 0, lane: 'bridge' },
+        { at: points[1].at + 1, label: 'Repeated outlet off', slot: 0, id, lane: 'relay', relay: 'off' },
+        { at: points[2].at + 1, label: 'Observed outlet on', slot: 0, id, lane: 'relay', relay: 'on' },
       ];
     });
     const selectedEvents = page.locator('#activity-events li');
     await explore(0);
-    assert.equal(await selectedEvents.count(), 1);
-    assert.match(await selectedEvents.first().textContent(), /At selected start/);
+    assert.equal(await selectedEvents.count(), 2);
+    assert.match(await selectedEvents.last().textContent(), /At selected start/);
     await explore(1);
     assert.equal(await selectedEvents.count(), 1);
     assert.match(await selectedEvents.first().textContent(), /At selected end/);
+    const interval = page.locator('#activity-miners');
+    assert.match(await interval.textContent(), /Relay last confirmed off/);
+    assert.doesNotMatch(await interval.textContent(), /fresh outlet observation/);
     await explore(2);
-    assert.equal(await selectedEvents.count(), 0);
+    assert.equal(await selectedEvents.count(), 1);
+    assert.match(await selectedEvents.first().textContent(), /Observed outlet on/);
     const clear = page.getByRole('button', { name: 'Clear activity history' });
     const canceled = page.waitForEvent('dialog');
     const firstClick = clear.click();

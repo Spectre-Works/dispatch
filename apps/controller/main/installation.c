@@ -202,7 +202,7 @@ typedef struct {
     uint32_t since, solar_off_since, startup_at, next_command, connection_epoch, observation_day, next_profile;
     uint32_t next_probe, next_miner, meter_wait_until;
     uint8_t outlet_failures, miner_failures;
-    bool startup_tracking, retain_on;
+    bool startup_tracking, retain_on, relay_known;
     uint32_t zero_since, next_destination, destination_at, recovery_requested_at;
     dispatch_work_monitor work;
     struct {
@@ -423,7 +423,7 @@ static void archive_event(unsigned slot, event_kind kind, dispatch_action action
 {
     if (!utc) return;
     switch (kind) {
-        case EVENT_OUTLET_ON: case EVENT_OUTLET_OFF: case EVENT_OUTLET_LOST:
+        case EVENT_OUTLET_ON: case EVENT_OUTLET_OFF:
         case EVENT_COMMAND_ON: case EVENT_COMMAND_OFF: case EVENT_COMMAND_ERROR: case EVENT_RECOVERY_ACK:
         case EVENT_MINER_RESTART: case EVENT_MINER_RESTART_CONFIRMED:
         case EVENT_DEFAULT_MODE: case EVENT_LOW_MODE: case EVENT_BALANCE_MODE: case EVENT_IDLE_MODE:
@@ -3252,7 +3252,10 @@ static void observation(unsigned index, shelly_result result, const shelly_sampl
             d->since = now;
             d->startup_tracking = was_fresh && outlet->on;
             d->startup_at = now;
+        }
+        if (!d->relay_known || outlet->on != v->outlet.on) {
             record(index, outlet->on ? EVENT_OUTLET_ON : EVENT_OUTLET_OFF);
+            d->relay_known = true;
         }
         if (d->pending != DISPATCH_KEEP && (d->pending == DISPATCH_ON) == outlet->on) {
             record_action(index, EVENT_CONFIRMED, d->pending, EVENT_NO_REASON);
@@ -3289,12 +3292,12 @@ static void observation(unsigned index, shelly_result result, const shelly_sampl
         else if (d->pending != DISPATCH_ON && !(state.hold_on & (1u << index)) && !testing_outlet(index))
             remember_outlet_off(index, true);
     } else if (outlet_update) {
-        if (was_fresh) {
-            record(index, EVENT_OUTLET_LOST);
-        }
         d->startup_tracking = false;
         if (!same_connection || result == SHELLY_IDENTITY) v->observed = false;
-        if (result == SHELLY_IDENTITY) remember_outlet_off(index, false);
+        if (result == SHELLY_IDENTITY) {
+            d->relay_known = false;
+            remember_outlet_off(index, false);
+        }
     }
     if (outlet_update) v->outlet_result = result;
     if (miner && (!v->miner_polled || v->miner.responding != miner->responding) && (miner->responding || !work_paused)) {

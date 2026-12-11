@@ -536,16 +536,17 @@ static void timeline_write_events(httpd_req_t *request, uint32_t from, uint32_t 
         timeline_event event;
         if (!timeline_event_read(--position, &event)) continue;
         if (event.epoch < from) { position = earliest; break; }
-        const char *lane = "relay", *edge = "note";
+        const char *lane = "relay", *edge = "note", *relay = NULL;
         switch (event.kind) {
+            case EVENT_OUTLET_LOST: continue;
             case EVENT_DAYLIGHT_BRIDGE_STARTED: lane = "bridge"; edge = "start"; break;
             case EVENT_DAYLIGHT_BRIDGE_REARMED: case EVENT_DAYLIGHT_BRIDGE_ENDED: lane = "bridge"; edge = "end"; break;
             case EVENT_DEFAULT_MODE: case EVENT_LOW_MODE: case EVENT_BALANCE_MODE: case EVENT_IDLE_MODE:
                 lane = "preset"; edge = "change"; break;
             case EVENT_POWER_MODE_UNCONFIRMED: case EVENT_PRESET_SOLAR_LOWER: case EVENT_PRESET_SOLAR_RESTORE:
             case EVENT_PRESET_EVAL_APPLIED: case EVENT_PRESET_EFFICIENT: case EVENT_PRESET_BRIDGE_LOWER: lane = "preset"; break;
-            case EVENT_OUTLET_ON: edge = "on"; break;
-            case EVENT_OUTLET_OFF: edge = "off"; break;
+            case EVENT_OUTLET_ON: relay = edge = "on"; break;
+            case EVENT_OUTLET_OFF: relay = edge = "off"; break;
             case EVENT_POWER_TEST_STARTED: edge = "on"; break;
             case EVENT_POWER_TEST_COMPLETE: case EVENT_POWER_TEST_CANCELED: case EVENT_POWER_TEST_FAILED: edge = "off"; break;
             case EVENT_ACCOUNTING_CLEARED: lane = "account"; break;
@@ -555,6 +556,7 @@ static void timeline_write_events(httpd_req_t *request, uint32_t from, uint32_t 
         if (!label) continue;
         add(request, "%s{\"at\":%lu,\"sequence\":%lu,\"slot\":%u,\"id\":%u,\"lane\":\"%s\",\"edge\":\"%s\",\"label\":\"%s\"",
             emitted++ ? "," : "", (unsigned long)event.epoch, (unsigned long)event.sequence, event.slot, event.identity, lane, edge, label);
+        if (relay) add(request, ",\"relay\":\"%s\"", relay);
         if (event.reason <= DISPATCH_DAYLIGHT_EVIDENCE ||
             (event.reason >= DISPATCH_POWER_TEST && event.reason <= DISPATCH_START_WINDOW_SHORT))
             add(request, ",\"reason\":\"%s\"", dispatch_explanation(event.reason));
