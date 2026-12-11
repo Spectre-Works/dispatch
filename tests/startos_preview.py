@@ -161,6 +161,7 @@ def parity(build, directory):
         result += b"".join(subprocess.check_output((replay, directory / f"sunset-{edition}", stage))
                            for stage in ("sunset", "sunset-restart"))
         result += subprocess.check_output((replay, directory / f"dropout-{edition}", "daylight-dropout"))
+        result += subprocess.check_output((replay, directory / f"running-{edition}", "running-dropout"))
         for condition in ("solar", "low", "missing"):
             meter = directory / f"meter-{edition}-{condition}"
             subprocess.run((replay, meter, "meter-checkpoint"), check=True)

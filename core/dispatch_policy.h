@@ -135,7 +135,7 @@ typedef struct {
     dispatch_policy policy;
     dispatch_quiet_hours quiet;
     uint8_t priority[DISPATCH_LIMIT];
-    uint8_t manual_hold_mask, recovery_hold_mask, productive_mask;
+    uint8_t manual_hold_mask, recovery_hold_mask, productive_mask, retained_on_mask;
     uint32_t now;
     uint32_t next_start;
     uint32_t minute;

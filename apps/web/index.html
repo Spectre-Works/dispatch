@@ -1641,7 +1641,7 @@ function labelValue(label, value, detail) {
 }
 
 function outletLabel(device) {
-  if (device.outlet == null) return 'Outlet reading unavailable';
+  if (device.outlet == null) return device.retainedOn ? 'Last confirmed on' : 'Outlet reading unavailable';
   return device.outlet ? 'Powered on' : 'Powered off';
 }
 
@@ -2650,7 +2650,7 @@ function renderOutletRows() {
     if (!preview && preset) reason += ' · ' + preset;
     const pending = !state.enabled || !d.pending ? '' :
       state.paused ? 'Awaiting shutdown confirmation' : 'Awaiting outlet confirmation';
-    return {slot, action, reason, outlet:d.outlet, name:deviceLabel(slot), watts:d.watts, pending,
+    return {slot, action, reason, outlet:d.outlet, retainedOn:d.retainedOn, name:deviceLabel(slot), watts:d.watts, pending,
       test:!preview && d.outlet === false && /Startup draw is unknown/.test(d.reason),
       changes:!unmapped && (proposed !== 'Keep state' || !!preset)};
   });
@@ -2661,7 +2661,7 @@ function renderOutletRows() {
   for (const row of Array.from(body.rows)) {
     if (!devices.some(({slot}) => String(slot) === row.dataset.slot)) row.remove();
   }
-  rows.forEach(({slot, action, reason, outlet, name, watts, pending, test, changes}, index) => {
+  rows.forEach(({slot, action, reason, outlet, retainedOn, name, watts, pending, test, changes}, index) => {
     const row = body.querySelector('[data-slot="' + slot + '"]') || body.insertRow(index);
     row.dataset.slot = slot;
     const equipment = entry('th', '');
@@ -2672,7 +2672,7 @@ function renderOutletRows() {
     equipment.append(inspect);
     equipment.scope = 'row';
     const readingCell = entry('td', '');
-    const status = entry('strong', outlet == null ? 'Unavailable' : outletLabel({outlet}), 'outlet-state');
+    const status = entry('strong', outlet == null && !retainedOn ? 'Unavailable' : outletLabel({outlet, retainedOn}), 'outlet-state');
     status.dataset.outlet = outlet == null ? 'unknown' : outlet ? 'on' : 'off';
     readingCell.append(status, entry('small', reading(watts, 'W'), 'muted outlet-watts'));
     if (pending) readingCell.append(entry('small', pending, 'warn'));
@@ -4550,7 +4550,7 @@ function download(name, content) {
 }
 
 function supportReport() {
-  const deviceFields = ['outlet','outletStatus','miner','summary','watts','wh','sampleAge','minerAge','mhs',
+  const deviceFields = ['outlet','outletStatus','retainedOn','miner','summary','watts','wh','sampleAge','minerAge','mhs',
     'rateWindow','accepted','action','reason','pending','runningWatts','startup','learnedMhs','minMhs',
     'maxMhs','minWatts','maxWatts','powerSamples','hashSamples','startupSamples','firstRun','commandHeld',
     'workMissing','recoveryExhausted'];

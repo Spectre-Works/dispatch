@@ -183,10 +183,11 @@ static void device_status(httpd_req_t *request, unsigned i)
         [SHELLY_IDENTITY] = "Device ID does not match",
     };
     add(request, "%s{\"ip\":\"%s\",\"identity\":\"%s\",\"minerIp\":\"%s\","
-        "\"outlet\":%s,\"outletStatus\":\"%s\",\"miner\":%s,\"summary\":%s,\"pending\":%s,",
+        "\"outlet\":%s,\"outletStatus\":\"%s\",\"retainedOn\":%s,\"miner\":%s,\"summary\":%s,\"pending\":%s,",
         i ? "," : "", assoc->shelly.ip, assoc->shelly.identity, assoc->miner_ip,
         device->observed ? truth(device->outlet.on) : "null",
         device->observed || device->outlet_result != SHELLY_OK ? outlet_errors[device->outlet_result] : "Awaiting fresh sample",
+        truth(device->retained_on),
         device->miner_polled ? truth(device->miner.responding) : "null",
         truth(device->miner.summary_available), truth(device->command_pending));
     add(request, "\"action\":\"%s\",\"reason\":\"%s\"", action[device->decision.action],

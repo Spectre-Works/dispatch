@@ -181,7 +181,7 @@ typedef struct {
     power_test_view power_test;
     shelly_result outlet_result;
     dispatch_decision decision;
-    bool observed, miner_polled, command_pending;
+    bool observed, retained_on, miner_polled, command_pending;
     miner_destination destination;
     slot_coordination coordination;
     uint32_t override_seconds, recovery_seconds;

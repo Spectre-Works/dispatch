@@ -61,6 +61,14 @@ decisions for other outlets. DISPATCH requires a fresh observation before
 switching that outlet. An on request, a reported on state, an identity
 mismatch, or a changed pairing clears the remembered off state.
 
+When DISPATCH is controlling an outlet last confirmed on, it uses its last
+metered draw for solar allocation and daylight gap decisions for up to 60
+seconds after the last successful reading. A relay command, device or
+connection change, or an active outlet timer can invalidate the estimate.
+DISPATCH waits for fresh readings before switching that outlet or automatically
+adding load elsewhere. It reserves room in the allowance for unreported consumption
+and accounts for the energy when the outlet meter reports again.
+
 Within daylight hours, gap coverage can also keep observed running miners on
 while the energy source is unavailable. For the allowance, DISPATCH counts
 draw without measured solar coverage as paid. The gap timer, allowance,

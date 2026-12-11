@@ -305,9 +305,94 @@ static void daylight_outlet_dropout(void)
     active.on = true;
     active.watts = 500;
     observation(1, SHELLY_OK, &active, NULL, true, elapsed);
-    observation(1, SHELLY_NETWORK, &spare, NULL, true, elapsed);
+    observation(1, SHELLY_PROTOCOL, &spare, NULL, true, elapsed);
     assert(!confirmed_off(1) && !inputs(elapsed, replay_clock()).solar.load_known);
     puts("An unreachable outlet last confirmed off leaves healthy outlets operating beyond the old timeout");
+}
+
+static void running_outlet_dropout(void)
+{
+    state.daylight = (daylight_settings){.latitude_e4 = 397392, .longitude_e4 = -1049903, .minutes = 60, .enabled = true};
+    state.solar = (solar_settings){.ip = "10.241.0.3", .port = 8899};
+    state.settings.policy.rate_millicents_per_kwh = 13900;
+    state.settings.policy.daily_allowance_millicents = 22000;
+    state.follow.reserve = 500;
+    state.follow.start_watts[1] = 200;
+    state.enabled = true;
+    state.first_run[0] = state.first_run[1] = RUN_MAPPING;
+    state.settings.device[0].shelly = (shelly_target){.ip = "10.241.0.1", .identity = "shellyplusplugsus-000000000001"};
+    state.settings.device[1].shelly = (shelly_target){.ip = "10.241.0.2", .identity = "shellyplusplugsus-000000000002"};
+    const shelly_sample off = {.power_known = true, .energy_known = true, .total_mwh = 1000};
+    const uint32_t start = daylight_at(epoch).sunrise - epoch + 7200;
+    elapsed = start;
+    observation(1, SHELLY_OK, &off, NULL, true, elapsed);
+    runtime[1].since = start - DISPATCH_MIN_OFF;
+    sample(elapsed, 720, 1000000);
+    solar.result = ECU_OK;
+    solar.sampled = solar.sustained = true;
+    solar.epoch = network_epoch();
+    solar.at = solar.progress_at = elapsed;
+    solar.reading.online = 1;
+    solar.reading.watts = solar.supported_watts = 1500;
+    sample(start + 5, 720, 1001000);
+    dispatch_decision decisions[DISPATCH_LIMIT];
+    dispatch_inputs in = inputs(elapsed, replay_clock());
+    decide(&in, decisions, replay_clock());
+    assert(decisions[1].action == DISPATCH_ON);
+
+    elapsed = start + 10;
+    observation(0, SHELLY_NETWORK, &(shelly_sample){0}, NULL, true, elapsed);
+    in = inputs(elapsed, replay_clock());
+    decide(&in, decisions, replay_clock());
+    assert(!in.outlet[0].fresh && in.retained_on_mask == 1 && in.accounting_valid);
+    assert(in.solar.load_known && in.solar.running_watts == 720);
+    assert(decisions[0].action == DISPATCH_KEEP && decisions[1].action == DISPATCH_KEEP);
+    installation_read(&view);
+    assert(view.device[0].retained_on && !view.device[0].observed && !view.accounting_complete);
+    elapsed = start + 20;
+    observation(0, SHELLY_NETWORK, &(shelly_sample){0}, NULL, true, elapsed);
+    sample(start + 45, 720, 1009000);
+    assert(!state.budget.used_nano_cents && !telemetry_miner(0)->paid_mwh);
+    assert(runtime[0].since == start);
+
+    solar.reading.watts = solar.supported_watts = 860;
+    update_daylight_bridge(elapsed);
+    const uint64_t opened = state.bridge_started;
+    assert(bridge_active && opened == (uint64_t)replay_clock());
+    for (elapsed = start + 50; elapsed <= start + 85; elapsed += 5) {
+        const uint32_t since_sample = elapsed - start - 45;
+        if (since_sample == 5 || since_sample == 15 || since_sample == 35)
+            observation(0, SHELLY_NETWORK, &(shelly_sample){0}, NULL, true, elapsed);
+        update_solar_shed_timer(elapsed);
+        update_daylight_bridge(elapsed);
+        if (since_sample % TELEMETRY_SECONDS == 0) telemetry_tick(elapsed);
+        assert(bridge_active && state.bridge_started == opened && paid_authority == TIMELINE_PAID_GAP);
+    }
+    sample(start + 90, 720, 1018000);
+    assert(state.budget.used_nano_cents == 4500 * 13900ULL && telemetry_miner(0)->paid_mwh == 4500);
+    assert(!inputs(elapsed, replay_clock()).retained_on_mask);
+
+    // The live allowance has to cover both unreported draw and the existing switch reserve.
+    const uint64_t spent = state.budget.used_nano_cents;
+    state.budget.used_nano_cents = 21500000000ULL;
+    in = inputs(elapsed, replay_clock());
+    assert(dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_BRIDGE);
+    elapsed += 10;
+    observation(0, SHELLY_NETWORK, &(shelly_sample){0}, NULL, true, elapsed);
+    in = inputs(elapsed, replay_clock());
+    assert(in.retained_on_mask && dispatch_paid_permission(&in) == DISPATCH_DAYLIGHT_BUDGET);
+    assert(state.budget.used_nano_cents == 21500000000ULL);
+    state.budget.used_nano_cents = spent;
+
+    runtime[0].pending = DISPATCH_OFF;
+    assert(!inputs(elapsed, replay_clock()).retained_on_mask);
+    runtime[0].pending = DISPATCH_KEEP;
+    elapsed = start + 90 + OUTLET_ON_GRACE_SECONDS + 1;
+    in = inputs(elapsed, replay_clock());
+    assert(!in.retained_on_mask && !in.accounting_valid && !in.solar.load_known);
+    update_daylight_bridge(elapsed);
+    assert(!bridge_active);
+    puts("Running outlet dropouts preserve daylight coverage and solar credit within the grace period");
 }
 
 static void checkpoint_solar_meter(void)
@@ -439,6 +524,10 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[2], "daylight-dropout")) {
         daylight_outlet_dropout();
+        return 0;
+    }
+    if (!strcmp(argv[2], "running-dropout")) {
+        running_outlet_dropout();
         return 0;
     }
     if (!strcmp(argv[2], "sunset") || !strcmp(argv[2], "sunset-restart")) {

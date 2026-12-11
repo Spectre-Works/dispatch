@@ -223,6 +223,10 @@ void dispatch_plan(const dispatch_inputs *in, dispatch_decision out[DISPATCH_LIM
             }
             continue;
         }
+        if (in->retained_on_mask) {
+            out[i].reason = DISPATCH_SOLAR_LOAD_UNKNOWN;
+            continue;
+        }
         dispatch_reason renewable = usable ? generation_start(solar, i, settled && !deficit) :
             source ? (solar->fresh ? DISPATCH_SOLAR_LOAD_UNKNOWN : DISPATCH_SOLAR_STALE) : DISPATCH_PAID_DISABLED;
         if (renewable == DISPATCH_WINDOW_OPEN && in->grid_source &&
@@ -285,7 +289,7 @@ dispatch_solar_preset_decision dispatch_solar_choose_preset(const dispatch_input
     const bool lowering = bridging ? confirmed_shortfall && dispatch_solar_deficit(solar) :
         headroom < 0 && confirmed_shortfall;
     if (bridging && (!lowering || solar->bridge.seconds < DISPATCH_BRIDGE_PRESET_MIN_SECONDS)) return chosen;
-    if (headroom < 0 && !lowering) return chosen;
+    if (!lowering && (headroom < 0 || in->retained_on_mask)) return chosen;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
         const dispatch_decision decision = decisions[i];
         // If another control constraint is stopping a miner, let the outlet decision finish first.

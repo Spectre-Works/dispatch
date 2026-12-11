@@ -202,7 +202,7 @@ typedef struct {
     uint32_t since, solar_off_since, startup_at, next_command, connection_epoch, observation_day, next_profile;
     uint32_t next_probe, next_miner, meter_wait_until;
     uint8_t outlet_failures, miner_failures;
-    bool startup_tracking;
+    bool startup_tracking, retain_on;
     uint32_t zero_since, next_destination, destination_at, recovery_requested_at;
     dispatch_work_monitor work;
     struct {
@@ -277,7 +277,7 @@ static struct {
     uint32_t fronius_watts, fronius_at;
     bool sampled, attempted, importing, consecutive, fronius_known;
 } grid;
-enum { SOURCE_GRACE_SECONDS = 60, METER_RECOVERY_WAIT = 20 };
+enum { SOURCE_GRACE_SECONDS = 60, OUTLET_ON_GRACE_SECONDS = 60, METER_RECOVERY_WAIT = 20 };
 static struct {
     int32_t observed, expected, requested;
     uint32_t deadline, next_poll, epoch, at;
@@ -1841,6 +1841,18 @@ static bool confirmed_off(unsigned i)
         state.test_armed != i + 1 && !testing_outlet(i);
 }
 
+static bool retained_on(unsigned i, uint32_t now)
+{
+    const device_runtime *device = &runtime[i];
+    const device_view *view = &device->view;
+    return state.enabled && mapping_allows_control(i) && device->retain_on && view->observed &&
+        network_online() && device->connection_epoch == network_epoch() &&
+        now - view->outlet_time <= OUTLET_ON_GRACE_SECONDS && device->pending == DISPATCH_KEEP &&
+        !(state.hold_mask & (1u << i)) && state.test_armed != i + 1 && !testing_outlet(i) &&
+        !(power_job.pending && power_job.slot == i && power_job.desired != GOLDSHELL_MODE_UNKNOWN) &&
+        view->outlet_time >= device->power_settle_until;
+}
+
 static void accrue_solar_credit(uint32_t now)
 {
     const bool measured = operating_grid();
@@ -1848,34 +1860,40 @@ static void accrue_solar_credit(uint32_t now)
     const uint32_t epoch = network_epoch();
     const uint32_t elapsed = now - solar_credit.at;
     solar_credit.at = now;
-    if (solar_credit.epoch != epoch || elapsed > OBSERVATION_TTL) {
+    if (solar_credit.epoch != epoch) {
         solar_credit.epoch = epoch;
         memset(solar_credit.watt_seconds, 0, sizeof(solar_credit.watt_seconds));
         return;
     }
-    if (!elapsed || (measured ? !grid_fresh(now) :
+    if (!elapsed || elapsed > OBSERVATION_TTL || (measured ? !grid_fresh(now) :
         !solar_first_fresh(now) || solar.reading.watts <= state.follow.reserve)) return;
 
     uint32_t draw[DISPATCH_LIMIT] = {0};
-    uint32_t total = 0;
+    uint32_t total = 0, fresh_total = 0;
+    unsigned retained = 0;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
         if (!state.settings.device[i].shelly.ip[0]) continue;
         const device_runtime *device = &runtime[i];
         if (!fresh(device, now)) {
             if (confirmed_off(i)) continue;
-            return;
+            if (!retained_on(i, now)) return;
+            retained |= 1u << i;
         }
         if (!device->view.outlet.on) continue;
         if (!device->view.outlet.power_known) return;
         draw[i] = (uint32_t)device->view.outlet.watts;
         total += draw[i];
+        if (!(retained & (1u << i))) fresh_total += draw[i];
     }
     if (!total) return;
-    const uint32_t available = measured ? dispatch_solar_coverage(total, grid.watts > 0 ? grid.watts : 0, total) :
-        solar.reading.watts - state.follow.reserve;
     const uint32_t limit = DISPATCH_PRORATE_SECONDS * DISPATCH_METER_CHANNEL_WATTS;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
         if (!draw[i]) continue;
+        // With measured import, don't dilute a channel's share of grid power
+        // by assuming that other unreadable outlets are also drawing power.
+        const uint32_t shared_draw = measured ? fresh_total + ((retained & (1u << i)) ? draw[i] : 0) : total;
+        const uint32_t available = measured ? dispatch_solar_coverage(shared_draw,
+            grid.watts > 0 ? grid.watts : 0, shared_draw) : solar.reading.watts - state.follow.reserve;
         uint32_t bank = solar_credit.watt_seconds[i];
         if (!bank || now - solar_credit.first_credit[i] > DISPATCH_PRORATE_SECONDS) {
             bank = 0;
@@ -1883,7 +1901,7 @@ static void accrue_solar_credit(uint32_t now)
         }
         // Share generation after the reserve, including headroom for meter timing
         // and load variation. Accounting caps the credit at the actual energy delta.
-        const uint64_t watt_seconds = bank + (uint64_t)available * draw[i] * elapsed / total;
+        const uint64_t watt_seconds = bank + (uint64_t)available * draw[i] * elapsed / shared_draw;
         solar_credit.watt_seconds[i] = watt_seconds < limit ? watt_seconds : limit;
     }
 }
@@ -1919,7 +1937,7 @@ static bool generation_load(dispatch_inputs *in, unsigned i, const dispatch_outl
     const device_runtime *device = &runtime[i];
     const uint16_t expected = startup_watts(i, state.follow.start_watts[i]);
     solar_power->start_watts[i] = expected;
-    if (!outlet->fresh) return retained_off;
+    if (!outlet->fresh && !(in->retained_on_mask & (1u << i))) return retained_off;
     if (outlet->on) {
         if (!device->view.outlet.power_known) return false;
         const double watts = device->view.outlet.watts;
@@ -2000,6 +2018,7 @@ static dispatch_inputs inputs(uint32_t now, time_t utc_now)
         }
     }
     bool powered = false;
+    uint32_t unmetered_seconds = 0;
     for (unsigned i = 0; i < DISPATCH_LIMIT; ++i) {
         const device_runtime *device = &runtime[i];
         const bool present = state.settings.device[i].shelly.ip[0];
@@ -2013,14 +2032,25 @@ static dispatch_inputs inputs(uint32_t now, time_t utc_now)
         in.solar_off_since[i] = device->solar_off_since;
         const slot_coordination *slot = &state.coordination[i];
         const bool retained_off = present && !in.outlet[i].fresh && confirmed_off(i);
+        const bool retaining_on = present && !in.outlet[i].fresh && retained_on(i, now);
+        if (retaining_on) {
+            in.retained_on_mask |= 1u << i;
+            unmetered_seconds += now - device->view.outlet_time;
+        }
         in.solar.load_known &= generation_load(&in, i, &in.outlet[i], now, retained_off);
-        powered |= present && in.outlet[i].fresh && in.outlet[i].on;
+        powered |= present && (in.outlet[i].fresh || retaining_on) && in.outlet[i].on;
         const bool override = utc_now && slot->override_until > (uint64_t)utc_now;
         in.priority[i] = override && slot->mode == OVERRIDE_PREFER ? UINT8_MAX : slot->priority;
         if (override && slot->mode == OVERRIDE_HOLD) in.manual_hold_mask |= 1u << i;
         if (utc_now && slot->recovery_until > (uint64_t)utc_now) in.recovery_hold_mask |= 1u << i;
         if (present && !retained_off)
-            in.accounting_valid &= meter_current(i, in.outlet[i].fresh, utc_now, state.budget.day);
+            in.accounting_valid &= meter_current(i, in.outlet[i].fresh || retaining_on, utc_now, state.budget.day);
+    }
+    // Reserve for unreported draw in paid decisions. The meter still sets the actual charge.
+    if (unmetered_seconds) {
+        const uint64_t mwh = ((uint64_t)DISPATCH_METER_CHANNEL_WATTS * unmetered_seconds * 1000 + 3599) / 3600;
+        const uint64_t cost = mwh * in.guard_rate;
+        in.used_nano_cents += cost < UINT64_MAX - in.used_nano_cents ? cost : UINT64_MAX - in.used_nano_cents;
     }
     if (grid_source) {
         const int32_t conservative = grid.previous_watts > grid.watts ? grid.previous_watts : grid.watts;
@@ -2139,7 +2169,7 @@ void installation_preview_plan(const dispatch_policy *policy, const dispatch_qui
     base.paused = false;
     base.used_nano_cents = 0;
     base.next_start = base.surplus.next_change = 0;
-    base.manual_hold_mask = base.recovery_hold_mask = 0;
+    base.manual_hold_mask = base.recovery_hold_mask = base.retained_on_mask = 0;
     base.now += DISPATCH_MIN_ON;
     const bool source = base.solar.configured;
     dispatch_solar_preset_slot presets[DISPATCH_LIMIT] = {0};
@@ -2261,6 +2291,7 @@ static const char *test_start_block(unsigned slot, const dispatch_inputs *in, bo
     if (testing_outlet(power_test.slot) && !queued) return "Wait for the current power test to finish.";
     const device_runtime *device = &runtime[slot];
     if (!in->outlet[slot].fresh) return "Wait for a fresh outlet reading.";
+    if (in->retained_on_mask) return "Wait for fresh readings from the running outlets.";
     if (in->outlet[slot].on) return "Start the test with this outlet off.";
     if (!outlet_timed_test(state.settings.device[slot].shelly.identity))
         return "This outlet profile does not provide a timed power test. Enter a startup estimate in Energy.";
@@ -2321,6 +2352,7 @@ static shelly_result send_relay(unsigned slot, bool on, uint16_t timed, bool *cu
     }
     relay_revision = generation;
     relay_epoch = network_epoch();
+    runtime[slot].retain_on = false;
     unlock();
     const shelly_result result = timed ? outlet_timed_on(&target, timed, relay_may_start) :
         outlet_set(&target, &ha, mqtt, on, on ? relay_may_start : relay_current);
@@ -2539,7 +2571,10 @@ static void telemetry_tick(uint32_t now)
     dispatch_decision decisions[DISPATCH_LIMIT];
     decide(&in, decisions, utc);
     uint32_t day = 0;
-    if (local_time(utc, &day, NULL)) telemetry_budget(day);
+    if (local_time(utc, &day, NULL)) {
+        if (in.retained_on_mask) accrue_solar_credit(now);
+        telemetry_budget(day);
+    }
     if (bridge_active) telemetry.sample.flags |= TIMELINE_BRIDGE;
     else telemetry.sample.flags &= ~TIMELINE_BRIDGE;
     telemetry.sample.productive = in.productive_mask;
@@ -2708,7 +2743,7 @@ void installation_read(installation_view *view)
         .activity_generation = state.activity_generation,
         .used_nano_cents = state.budget.used_nano_cents,
         .worker_stack = worker_stack, .clock_valid = in.clock_valid,
-        .accounting_complete = in.accounting_valid, .paused = in.paused,
+        .accounting_complete = in.accounting_valid && !in.retained_on_mask, .paused = in.paused,
         .pause_indefinite = state.pause_indefinite,
         .next = next_operation(&in, decisions, utc),
         .pause_seconds = utc && state.pause_until > (uint64_t)utc
@@ -2895,6 +2930,7 @@ void installation_read(installation_view *view)
         view->device[i].recovery_status = recovery_status(i, now, view->local_day, utc);
         view->device[i].decision = decisions[i];
         view->device[i].observed = in.outlet[i].fresh;
+        view->device[i].retained_on = in.retained_on_mask & (1u << i);
         view->device[i].command_pending = runtime[i].pending != DISPATCH_KEEP &&
             !(state.hold_mask & (1u << i));
         if (!network_online() || runtime[i].connection_epoch != network_epoch() ||
@@ -3146,7 +3182,9 @@ static void observation(unsigned index, shelly_result result, const shelly_sampl
     device_view *v = &d->view;
     const uint32_t connection = network_epoch();
     const bool same_connection = d->connection_epoch == connection;
-    const bool recent = v->observed && same_connection && now - v->outlet_time <= OBSERVATION_TTL;
+    const bool recent = v->observed && same_connection && (now - v->outlet_time <= OBSERVATION_TTL ||
+        (outlet_update && result == SHELLY_OK && outlet->on && retained_on(index, now)));
+    if (outlet_update && (!same_connection || (result != SHELLY_OK && result != SHELLY_NETWORK))) d->retain_on = false;
     bool was_fresh = fresh(d, now);
     if (outlet_update && (!was_fresh || result != SHELLY_OK || !outlet->on)) {
         d->power_checked = 0;
@@ -3246,6 +3284,7 @@ static void observation(unsigned index, shelly_result result, const shelly_sampl
         v->outlet = *outlet;
         v->observed = true;
         v->outlet_time = now;
+        d->retain_on = outlet->on && outlet->power_known && outlet->energy_known && !outlet->timer_active;
         if (outlet->on) remember_outlet_off(index, false);
         else if (d->pending != DISPATCH_ON && !(state.hold_on & (1u << index)) && !testing_outlet(index))
             remember_outlet_off(index, true);
@@ -4230,6 +4269,7 @@ static bool preset_power_fits(unsigned slot, goldshell_mode target, const dispat
         if (!watts) return false;
     }
     if (watts <= draw) return true;
+    if (in->retained_on_mask) return false;
     const uint32_t extra = watts - draw;
     if (in->solar.configured && in->solar.fresh && in->solar.load_known &&
         in->solar.sustained && dispatch_solar_headroom(&in->solar) >=
